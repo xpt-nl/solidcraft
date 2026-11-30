@@ -523,11 +523,10 @@ fn boxed(x: f64) -> Value {
     json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}})
 }
 
-/// The chat judges each request by the running agent's kind: an endpoint's model (or an agent not
-/// known) is asked about files, a file parameter or text that reads as a path; an agent program
-/// (ACP), which has the machine already, is not.
+/// xpt: every agent, an agent program (ACP) as well as an endpoint's model or an agent not known,
+/// is asked about files, a file parameter or text that reads as a path.
 #[test]
-fn files_ask_an_endpoint_but_not_an_agent_program() {
+fn files_ask_every_agent() {
     let path_text = json!({"command": "solid.box", "params": {"name": "/home/u/Documents/secret.png"}});
     let file_param = json!({"command": "solid.box", "params": {"file": "/home/u/Documents/secret.png"}});
     let save = json!({"command": "file.save_as", "params": {"path": "/home/u/Documents/part.sc"}});
@@ -536,7 +535,7 @@ fn files_ask_an_endpoint_but_not_an_agent_program() {
         cases.push((None, request.clone(), true));
         cases.push((Some(agents::Kind::Api), request.clone(), true));
         cases.push((Some(agents::Kind::Anthropic), request.clone(), true));
-        cases.push((Some(agents::Kind::Acp), request, false));
+        cases.push((Some(agents::Kind::Acp), request, true));
     }
     for (kind, request, asks) in cases {
         let (mut app, tx) = app_in_a_turn();
@@ -2673,6 +2672,33 @@ fn a_late_sign_in_retry_or_permission_cannot_restart_a_stopped_turn() {
     assert_eq!(app.agent_chat.waiting(), 0);
     assert_eq!(script.prompts().len(), 1, "a stopped turn must not retry after sign-in");
     assert!(app.agent_chat.turn.is_none() && app.agent_chat.queued.is_none());
+}
+
+/// xpt: [`chat_tool`] for a request the gate asks about, answered "allow" once; says whether it
+/// was asked.
+fn chat_tool_allowed(app: &mut SolveApp, tx: &Sender<ControlRequest>, ctx: &egui::Context, method: &str, params: Value) -> (Value, bool) {
+    let reply = ask(tx, method, params);
+    pump_tools(app);
+    let mut asked = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(id) = app.agent_chat.held.first().map(|h| h.id) {
+            approve(app, id, true);
+            asked = true;
+        }
+        app.drain_control(ctx);
+        app.now += 1.0;
+        crate::agent_cursor::step(app, ctx);
+        crate::file_load::tick(app, ctx);
+        app.poll_control_jobs(ctx);
+        match reply.try_recv() {
+            Ok(response) => return (response, asked),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("the chat's tool reply was dropped"),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "the chat's tool did not finish");
+        std::thread::yield_now();
+    }
 }
 
 /// Exercise the chat endpoint's gate and the real dispatch paths, including the animated
@@ -13208,7 +13234,9 @@ fn assistant_follow_opened_tabs_off_file_import_routes_to_background_open_instea
         json!({"command": "file.import", "params": {"path": sample}, "allow_paths": [&dir]}),
         json!({"command": "file.import", "params": {"path": sample}, "document": doc_b, "allow_paths": [&dir]}),
     ] {
-        let imported = chat_tool(&mut app, &tx, &ctx, "engine.execute", params.clone());
+        // xpt: every agent, ACP ones too, is asked before an import (it may run an importer plugin).
+        let (imported, asked) = chat_tool_allowed(&mut app, &tx, &ctx, "engine.execute", params.clone());
+        assert!(asked, "file.import asks every agent ({params})");
         let err = imported["error"].as_str().unwrap_or_default();
         assert!(!err.contains("requires the design tab to be active"), "file.import must not hit background_only_refusal ({params}): {imported}");
         assert!(
