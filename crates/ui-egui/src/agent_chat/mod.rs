@@ -3873,9 +3873,10 @@ fn pump_tools_for(
         // For an endpoint's model, plugin runs, named tools and importers ask in every mode, alone
         // or as a batch step.
         let plugin_run = gate::runs_plugin(&req.method, &req.params) || crate::plugins::runs_plugin_code(session, &req.method, &req.params);
-        // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
-        // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
-        let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
+        // xpt: every agent, ACP ones too, is asked about files, plugin runs and uploads. The
+        // Claude adapter runs without a shell and with its own file tools behind the app's
+        // permission questions, so "it has the machine already" does not hold for it.
+        let reach = gate::Reach::AppOnly;
         let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
