@@ -523,11 +523,10 @@ fn boxed(x: f64) -> Value {
     json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}})
 }
 
-/// The chat judges each request by the running agent's kind: an endpoint's model (or an agent not
-/// known) is asked about files, a file parameter or text that reads as a path; an agent program
-/// (ACP), which has the machine already, is not.
+/// xpt: every agent, an agent program (ACP) as well as an endpoint's model or an agent not known,
+/// is asked about files, a file parameter or text that reads as a path.
 #[test]
-fn files_ask_an_endpoint_but_not_an_agent_program() {
+fn files_ask_every_agent() {
     let path_text = json!({"command": "solid.box", "params": {"name": "/home/u/Documents/secret.png"}});
     let file_param = json!({"command": "solid.box", "params": {"file": "/home/u/Documents/secret.png"}});
     let save = json!({"command": "file.save_as", "params": {"path": "/home/u/Documents/part.sc"}});
@@ -536,7 +535,7 @@ fn files_ask_an_endpoint_but_not_an_agent_program() {
         cases.push((None, request.clone(), true));
         cases.push((Some(agents::Kind::Api), request.clone(), true));
         cases.push((Some(agents::Kind::Anthropic), request.clone(), true));
-        cases.push((Some(agents::Kind::Acp), request, false));
+        cases.push((Some(agents::Kind::Acp), request, true));
     }
     for (kind, request, asks) in cases {
         let (mut app, tx) = app_in_a_turn();
