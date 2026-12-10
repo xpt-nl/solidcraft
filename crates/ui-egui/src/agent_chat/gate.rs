@@ -410,7 +410,11 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
         return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
     // Files, and commands that replace, reload, or close the active design.
-    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
+    // `component.save_part` and `component.split_all` write part files beside the design when no
+    // `path` or `folder` names them, and replace existing ones (`split_all` with `overwrite`).
+    let file_command = id.starts_with("file.")
+        || id.starts_with("doc.")
+        || matches!(id, "render.export" | "render.start" | "document.close" | "component.save_part" | "component.split_all");
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.
     let with_slicer = |question: String| {
@@ -804,6 +808,25 @@ mod tests {
             deep = json!({"n": deep});
         }
         assert!(matches!(exec("solid.box", deep), Verdict::Ask(_)));
+    }
+
+    /// Saving components as part files beside the design names no file, and still asks a model
+    /// whose only way to files is the app: the files are written, or replaced, outside undo.
+    #[test]
+    fn part_files_written_beside_the_design_ask() {
+        solidcraft_engine_app::install();
+        let exec_as = |id: &str, p: &Value, reach| request_as("engine.execute", &json!({"command": id, "params": p}), 5, reach);
+        for (id, p) in [
+            ("component.save_part", json!({"component": 3})),
+            ("component.save_part", json!({"component": "Bracket"})),
+            ("component.split_all", json!({})),
+            ("component.split_all", json!({"overwrite": true})),
+        ] {
+            assert!(matches!(exec_as(id, &p, Reach::AppOnly), Verdict::Ask(_)), "{id} {p}");
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(_)), "{id} {p}");
+            let batch = json!({"commands": [{"command": "solid.box"}, {"command": id, "params": p}]});
+            assert!(matches!(request("engine.batch", &batch, 5), Verdict::Ask(_)), "batch {id} {p}");
+        }
     }
 
     /// A file under a key the gate does not list, or inside a list (a nested struct the engine

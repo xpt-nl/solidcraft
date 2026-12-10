@@ -7178,6 +7178,9 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "execute", "params": {"command": "FILE.SAVE", "params": {"path": sc_path.to_string_lossy()}}}), "file.save"),
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
+        // Part files beside the design: no path names them.
+        (json!({"command": "component.save_part", "params": {"component": 1}}), "component.save_part"),
+        (json!({"command": "component.split_all", "params": {"overwrite": true}}), "component.split_all"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
     ] {
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [extra_box.clone(), step.clone()]}));
