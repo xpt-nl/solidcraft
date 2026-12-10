@@ -2707,6 +2707,8 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
             | "file.send_to_slicer"
             | "file.open_in_easyprint"
             | "component.extract"
+            | "component.save_part"
+            | "component.split_all"
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"
