@@ -5979,6 +5979,19 @@ mod importers {
             let refused = s.execute("component.insert_design", &keep).unwrap_err().to_string();
             assert!(refused.contains("one component"), "{refused}");
         }
+        // Opening the saved design settles old links, which reads this link again with its
+        // plugin: opening it, or going back to it, runs the plugin; a design without one doesn't.
+        let saved = root.join("linked.sc").to_string_lossy().into_owned();
+        let plain = root.join("plain.sc").to_string_lossy().into_owned();
+        let mut other = crate::Session::default();
+        other.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        other.execute("file.save_as", &json!({"path": plain})).unwrap();
+        assert!(!crate::cmd::opening_runs_linked_importer(&other, "file.revert_saved", &json!({})));
+        assert!(!crate::cmd::opening_runs_linked_importer(&s, "doc.open", &json!({"path": plain})));
+        s.execute("file.save_as", &json!({"path": saved})).unwrap();
+        assert!(std::fs::read(&saved).is_ok_and(|bytes| solidcraft_io::is_design_container(&bytes)), "a real .sc container");
+        assert!(crate::cmd::opening_runs_linked_importer(&other, "doc.open", &json!({"path": saved})));
+        assert!(crate::cmd::opening_runs_linked_importer(&s, "file.revert_saved", &json!({})));
         std::fs::remove_dir_all(root).unwrap();
     }
 
