@@ -59,6 +59,7 @@ pub(crate) fn runs_plugin_code(session: &solidcraft_engine::Session, method: &st
         command.eq_ignore_ascii_case("plugin.run")
             || solidcraft_engine::cmd::runs_plugin_importer(session, command, params)
             || solidcraft_engine::cmd::runs_plugin_exporter(session, command, params)
+            || solidcraft_engine::cmd::opening_runs_linked_importer(session, command, params)
     };
     match method {
         "engine.execute" | "command" => step(params),
