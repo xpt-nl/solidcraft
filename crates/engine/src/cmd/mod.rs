@@ -253,6 +253,7 @@ pub(crate) use file::import::realign_imports;
 pub(crate) use file::mesh_crease_angle;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
+pub use file::opening_runs_linked_importer;
 pub use file::runs_plugin_exporter;
 pub use file::runs_plugin_importer;
 pub use file::staged_step_body_index;

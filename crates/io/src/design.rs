@@ -1675,6 +1675,40 @@ pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &m
     links.paths().map(Some)
 }
 
+#[derive(serde::Deserialize)]
+struct LinkPlugin {
+    #[serde(default)]
+    plugin: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct LinkByPlugin {
+    #[serde(default)]
+    importer: Option<LinkPlugin>,
+}
+
+/// Serde skips the rest of the document, including any inline geometry.
+#[derive(serde::Deserialize)]
+struct PluginLinks {
+    #[serde(default)]
+    links: std::collections::BTreeMap<u64, LinkByPlugin>,
+}
+
+/// Whether the design at `path` holds a component link that an importer plugin read, which
+/// Update Links (and opening the design, which settles old links) reads again with that plugin.
+/// Reads only the links of the document. A file that can't be opened or read as links is an
+/// error, which the caller treats as a plugin run.
+pub fn design_links_name_importer_plugin(path: &str) -> Result<bool> {
+    let mut source = open_regular_file(path)?;
+    let links: PluginLinks = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        reader.read_part_with("document.json", max_design(), |part, _| serde_json::from_reader(BufReader::new(part)).map_err(invalid))?
+    } else {
+        serde_json::from_reader(BufReader::new(source)).map_err(invalid)?
+    };
+    Ok(links.links.values().any(|link| link.importer.as_ref().is_some_and(|i| i.plugin.is_some())))
+}
+
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
     DesignContainerReader::new(Cursor::new(bytes))?.read_document()
 }

@@ -2972,6 +2972,44 @@ pub fn runs_plugin_importer(s: &Session, command: &str, params: &Value) -> bool 
     (format.is_some() || !reads_natively(path)) && !matches!(crate::plugin::importer_for(s, path, format), Ok(None))
 }
 
+/// Whether `command` opens a design whose links an importer plugin read: `doc.open` of a design
+/// (or of a drawing, which opens the design it draws) and `file.revert_saved`. Opening settles
+/// old links ([`super::component_link::settle_old_links`]), which reads such a link again with
+/// its plugin, as Update Links does. Reads the design's links only. Only the routes of `open` that
+/// never read a design are passed over (an importer plugin's file is [`runs_plugin_importer`]'s);
+/// any other file, whatever its name (`part.sc.bak` is read as a design), is read, and one that
+/// can't be read counts as one that runs a plugin.
+pub fn opening_runs_linked_importer(s: &Session, command: &str, params: &Value) -> bool {
+    let path = if command.eq_ignore_ascii_case("file.revert_saved") {
+        match s.path.as_deref() {
+            Some(path) => path.to_string(),
+            None => return false,
+        }
+    } else if command.eq_ignore_ascii_case("doc.open") {
+        let Some(path) = params.get("path").and_then(Value::as_str) else { return false };
+        if solidcraft_io::is_drawing_path(path) {
+            let Ok(drawing) = super::drawing_file::read(command, path) else { return true };
+            match super::drawing_file::drawn_design(&drawing, path) {
+                Some(design) => design,
+                // Refused before anything is opened.
+                None => return false,
+            }
+        } else if super::drawing_import_command(path).is_some()
+            || solidcraft_io::is_point_cloud_path(path)
+            || solidcraft_io::is_step_path(path)
+            || solidcraft_io::is_mesh_path(path)
+            || solidcraft_io::is_kicad_path(path)
+        {
+            return false;
+        } else {
+            path.to_string()
+        }
+    } else {
+        return false;
+    };
+    solidcraft_io::design_links_name_importer_plugin(&path).unwrap_or(true)
+}
+
 /// Whether `file.export` selects an installed exporter plugin instead of a native writer.
 /// Reads manifests only, using the same explicit-format and extension precedence as export.
 pub fn runs_plugin_exporter(s: &Session, command: &str, params: &Value) -> bool {
