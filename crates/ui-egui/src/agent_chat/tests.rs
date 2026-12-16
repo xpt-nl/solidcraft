@@ -9155,6 +9155,32 @@ fn importer_plugins_always_ask_like_plugin_runs() {
     assert!(!crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"file.export","params":{"path":"/tmp/part.step"}})));
     assert!(!crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"file.export","params":{"path":file,"format":"step"}})));
     assert!(!crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"solid.box","params":{}})));
+    // Opening a design settles its old links, which reads a link an importer plugin read again
+    // with that plugin: such a design, or going back to it, asks like the plugin run it is.
+    let linked = dir.join("linked.sc").to_string_lossy().into_owned();
+    let link = |importer: Value| json!({"links":{"7":{"path":"part.smp","importer":importer}}});
+    std::fs::write(&linked, link(json!({"format":"smp.convert","plugin":"smp"})).to_string()).unwrap();
+    let board = dir.join("board.sc").to_string_lossy().into_owned();
+    std::fs::write(&board, link(json!({"format":"kicad"})).to_string()).unwrap();
+    assert!(crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"doc.open","params":{"path":linked}})));
+    assert!(crate::plugins::runs_plugin_code(session, "engine.batch", &json!({"commands":[{"command":"doc.open","params":{"path":linked}}]})));
+    assert!(!crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"doc.open","params":{"path":board}})));
+    // Any name is read as a design, and a file that can't be read is judged a plugin run.
+    let renamed = dir.join("linked.sc.bak").to_string_lossy().into_owned();
+    std::fs::copy(&linked, &renamed).unwrap();
+    assert!(crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"doc.open","params":{"path":renamed}})));
+    let missing = dir.join("missing.sc").to_string_lossy().into_owned();
+    assert!(crate::plugins::runs_plugin_code(session, "engine.execute", &json!({"command":"doc.open","params":{"path":missing}})));
+    let mut reverting = solidcraft_engine::Session::default();
+    assert!(!crate::plugins::runs_plugin_code(&reverting, "engine.execute", &json!({"command":"file.revert_saved","params":{}})));
+    reverting.path = Some(linked.clone());
+    assert!(crate::plugins::runs_plugin_code(&reverting, "engine.execute", &json!({"command":"file.revert_saved","params":{}})));
+    reverting.path = Some(board);
+    assert!(!crate::plugins::runs_plugin_code(&reverting, "engine.execute", &json!({"command":"file.revert_saved","params":{}})));
+    let opening = ask(&tx, "engine.execute", json!({"command":"doc.open","params":{"path":linked}}));
+    pump_tools(&mut app);
+    assert_eq!(app.agent_chat.waiting(), 7, "opening a design whose links a plugin read waits for an answer");
+    assert!(opening.try_recv().is_err(), "nothing opens before the answer");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
