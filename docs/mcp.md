@@ -254,7 +254,11 @@ after running the call or not, so inspect the design before sending a change aga
 A `batch` that could not be sent says the app is not running, so it is safe to send again.
 The app serves 16 connections at once, and every bridged server, CLI run or script connected to
 it holds one; a call past that says the app refused it without running it, so it is safe to send
-again once one of them has ended.
+again once one of them has ended. A bridged server opens its `control.subscribe` stream only
+once a call has reached the app (or the client subscribed to the design resource), not at the
+handshake. After 5 minutes without a message it closes its connections, unless a request of it
+is still running in the app, and the next call connects again: an agent session left open holds
+none of the app's connections.
 
 stdout carries only protocol messages; errors go to stderr. Bridged screenshots are written to a
 temporary file by the app and read back by the server, so both must run on the same machine.
