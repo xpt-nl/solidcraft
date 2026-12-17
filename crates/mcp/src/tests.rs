@@ -6,6 +6,8 @@ use std::f64::consts::PI;
 use serde_json::{Value, json};
 
 use crate::{Headless, PROTOCOL_VERSION, Server, tool_definitions};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{BufRead as _, Write as _};
 
 fn server() -> Server {
     Server::new(Box::new(Headless::new(solidcraft_engine_app::session())))
@@ -10160,6 +10162,13 @@ fn serve_stdio_exits_and_disconnects_when_stdout_closes_with_stdin_open() {
 
     writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
     writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).unwrap();
+    // The stream opens once a call reached the app, not at the handshake.
+    writeln!(
+        stdin_w,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}}})
+    )
+    .unwrap();
     stdin_w.flush().unwrap();
     let mut on_event = push_rx.recv_timeout(Duration::from_secs(5)).expect("subscribed");
 
@@ -10418,4 +10427,195 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
     assert!(e.contains("radians") && e.contains("0.56"), "{e}");
+}
+
+/// A bridged backend for the idle tests (#32652): counts subscriptions, idle releases and dropped
+/// `control.subscribe` guards; `busy` makes it refuse to release, as a request still running in
+/// the app does.
+#[cfg(not(target_arch = "wasm32"))]
+struct IdleBackend {
+    subscribed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct IdleGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for IdleGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::backend::Backend for IdleBackend {
+    fn call(&mut self, method: &str, _: Value) -> Result<Value, String> {
+        match method {
+            "engine.execute" => Ok(json!({"feature": 1})),
+            _ => Ok(json!({})),
+        }
+    }
+    fn describe(&self) -> String {
+        "idle mock backend".into()
+    }
+    fn in_process(&self) -> bool {
+        false
+    }
+    fn has_ui(&self) -> bool {
+        false
+    }
+    fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(crate::ChangeEvent) + Send>) -> crate::SubscribeOutcome {
+        self.subscribed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::SubscribeOutcome::Subscribed {
+            initial: Some(crate::DesignState { document_id: "doc-1".into(), revision: 1, structure: None }),
+            guard: Box::new(IdleGuard(std::sync::Arc::clone(&self.dropped))),
+        }
+    }
+    fn release_idle(&mut self) -> bool {
+        if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct IdleSession {
+    subscribed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    to_server: std::io::PipeWriter,
+    replies: std::io::BufReader<std::io::PipeReader>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IdleSession {
+    fn start(idle: std::time::Duration) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let (subscribed, released, dropped, busy) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let backend = IdleBackend {
+            subscribed: Arc::clone(&subscribed),
+            released: Arc::clone(&released),
+            dropped: Arc::clone(&dropped),
+            busy: Arc::clone(&busy),
+        };
+        let (stdin, mut to_server) = std::io::pipe().unwrap();
+        let (from_server, stdout) = std::io::pipe().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut s = Server::new(Box::new(backend)).with_poll_interval(std::time::Duration::from_millis(10)).with_idle_release(idle);
+            s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+        });
+        writeln!(to_server, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{PROTOCOL_VERSION}"}}}}"#).unwrap();
+        writeln!(to_server, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+        to_server.flush().unwrap();
+        let mut session = Self { subscribed, released, dropped, busy, to_server, replies: std::io::BufReader::new(from_server), handle };
+        assert_eq!(session.reply_to(1)["id"], 1);
+        session
+    }
+
+    /// Read messages until the reply to `id` (notifications in between are skipped).
+    fn reply_to(&mut self, id: u64) -> Value {
+        loop {
+            let mut line = String::new();
+            self.replies.read_line(&mut line).unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    }
+
+    /// A tool call that reaches the app.
+    fn call(&mut self, id: u64) {
+        writeln!(
+            self.to_server,
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"execute","arguments":{{"command":"solid.box","params":{{"length":5,"width":5,"height":5}}}}}}}}"#
+        )
+        .unwrap();
+        self.to_server.flush().unwrap();
+        let reply = self.reply_to(id);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+
+    fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait up to 3 s for `counter` to reach `n`.
+    fn wait_for(counter: &std::sync::atomic::AtomicUsize, n: usize) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while Self::count(counter) < n {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn end(self) {
+        drop(self.to_server);
+        self.handle.join().unwrap();
+    }
+}
+
+/// #32652: the handshake alone opens no `control.subscribe` stream (every agent session starts
+/// this server, most never model); the first call that reaches the app does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bridged_session_subscribes_only_once_a_call_reaches_the_app() {
+    let mut session = IdleSession::start(std::time::Duration::from_secs(3600));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(IdleSession::count(&session.subscribed), 0, "no stream at the handshake");
+    session.call(2);
+    assert!(IdleSession::wait_for(&session.subscribed, 1), "the stream opens after the first call");
+    session.call(3);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(IdleSession::count(&session.subscribed), 1, "one stream, kept while in use");
+    session.end();
+}
+
+/// #32652: an idle session closes its request connection and its stream, and a later call
+/// connects and subscribes again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn idle_bridged_session_releases_its_connections_and_reconnects_on_the_next_call() {
+    let mut session = IdleSession::start(std::time::Duration::from_millis(150));
+    session.call(2);
+    assert!(IdleSession::wait_for(&session.subscribed, 1));
+    assert!(IdleSession::wait_for(&session.released, 1), "released after the idle time");
+    assert!(IdleSession::wait_for(&session.dropped, 1), "the control.subscribe stream is closed");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(IdleSession::count(&session.released), 1, "released once per idle spell, not again and again");
+    assert_eq!(IdleSession::count(&session.subscribed), 1, "no stream while idle");
+    session.call(3);
+    assert!(IdleSession::wait_for(&session.subscribed, 2), "the next call subscribes again");
+    assert!(IdleSession::wait_for(&session.released, 2), "and idles out again");
+    session.end();
+}
+
+/// #32652: a request still running in the app keeps the connection its reply waits on; the
+/// session releases once it no longer runs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn idle_release_waits_for_a_request_still_running_in_the_app() {
+    let mut session = IdleSession::start(std::time::Duration::from_millis(100));
+    session.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    session.call(2);
+    assert!(IdleSession::wait_for(&session.subscribed, 1));
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    assert_eq!(IdleSession::count(&session.released), 0, "nothing released while a request runs");
+    assert_eq!(IdleSession::count(&session.dropped), 0, "the stream stays too");
+    session.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(IdleSession::wait_for(&session.released, 1), "released once the request is done");
+    assert!(IdleSession::wait_for(&session.dropped, 1));
+    session.end();
 }
