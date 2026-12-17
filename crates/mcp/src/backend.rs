@@ -187,6 +187,13 @@ pub trait Backend {
             let _ = self.call("ui.camera", cam);
         }
     }
+    /// Close the control connection while the session idles, so an idle agent holds none of the
+    /// app's connection seats; the next call connects again. Refused (`false`) while a request of
+    /// this connection is still running in the app: its reply waits on that connection. Default:
+    /// nothing to close.
+    fn release_idle(&mut self) -> bool {
+        true
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
