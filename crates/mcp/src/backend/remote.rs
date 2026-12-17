@@ -471,6 +471,13 @@ impl Backend for Remote {
     fn disconnect(&mut self) {
         self.conn.disconnect();
     }
+    fn release_idle(&mut self) -> bool {
+        if self.conn.has_outstanding() {
+            return false;
+        }
+        self.conn.disconnect();
+        true
+    }
     fn app_options(&mut self) -> Result<Option<Value>, String> {
         // This runs on the serve loop before a tool call, so it never waits: not behind a request
         // still running (ask again on a later call), and one try with no retry, because a retry
@@ -939,6 +946,9 @@ impl Backend for Auto {
             (None, Some(h)) => h.restore_camera(saved),
             (None, None) => {}
         }
+    }
+    fn release_idle(&mut self) -> bool {
+        self.remote.as_mut().is_none_or(Backend::release_idle)
     }
     fn notice(&self) -> Option<String> {
         self.headless.as_ref().map(|_| format!("{}.", self.headless_notice()))
