@@ -36,6 +36,12 @@ const MAX_PENDING_NOTIFICATIONS: usize = 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How long a bridged session may sit without a message before it closes its connections to the
+/// app (#32652). The app serves a fixed number of connections, and an agent session can stay open
+/// for days: an idle one should hold none of them. The next call connects again.
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_IDLE_RELEASE: Duration = Duration::from_secs(300);
+
 /// Backoff after an idle poll cannot reach the bridged app, avoiding repeated reconnect attempts
 /// while the app is not running.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1127,6 +1133,21 @@ pub struct Server {
     poll_interval: Duration,
     #[cfg(not(target_arch = "wasm32"))]
     last_failed_poll: Option<Instant>,
+    /// See [`DEFAULT_IDLE_RELEASE`].
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_release: Duration,
+    /// When the last message was handled: the idle time [`Server::idle_release`] counts from.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_message: Instant,
+    /// Whether a tool call reached the app since the session started or last went idle. Until one
+    /// does, no `control.subscribe` stream is opened: a session that never models holds no
+    /// connection for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    app_in_use: bool,
+    /// Whether the connections were closed for idleness since the last message, so the idle timer
+    /// stays off until the next one.
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_released: bool,
     /// Tests: while set, every thread `serve` asks for is refused, as at the operating system's
     /// thread limit.
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1161,6 +1182,14 @@ impl Server {
             poll_interval: DEFAULT_POLL_INTERVAL,
             #[cfg(not(target_arch = "wasm32"))]
             last_failed_poll: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            idle_release: DEFAULT_IDLE_RELEASE,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_message: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            app_in_use: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            idle_released: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             refuse_threads: Arc::new(AtomicBool::new(false)),
         }
@@ -1206,6 +1235,13 @@ impl Server {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+    /// Close the connections to a bridged app after `idle` without a message (default
+    /// [`DEFAULT_IDLE_RELEASE`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_idle_release(mut self, idle: Duration) -> Self {
+        self.idle_release = idle;
         self
     }
     /// Drain server-to-client notifications queued since the last drain.
@@ -1390,7 +1426,7 @@ impl Server {
         let mut watch = WatchMode::Idle;
         let mut use_poll_timeout = self.sync_watch(&mut watch, tx, out_tx);
         let mut reader_closed = false;
-        while let Some((incoming, ids)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed) {
+        while let Some((incoming, ids)) = self.next_serve_message(rx, tx, out_tx, &mut watch, &mut use_poll_timeout, &mut reader_closed, side) {
             let listed = self.inner.tools().listed;
             let cancel_flag = flight.lock().ok().map(|mut f| f.start(ids, listed));
             self.inner.tools().cancel = cancel_flag;
@@ -1412,11 +1448,21 @@ impl Server {
                 f.finish(self.inner.tools().listed);
             }
             let remote_ok = std::mem::take(&mut self.inner.tools().remote_call_succeeded);
+            self.last_message = Instant::now();
+            self.idle_released = false;
             if remote_ok {
+                self.app_in_use = true;
                 self.last_failed_poll = None;
                 if matches!(watch, WatchMode::Backoff { .. }) {
                     watch = WatchMode::Idle;
                 }
+            }
+            if matches!(watch, WatchMode::Idle) && !self.inner.tools().subscriptions.is_empty() {
+                // The client just subscribed to the design resource while nothing watched the app
+                // (it no longer does from the handshake on, #32652): start watching before the
+                // reply, so an edit made right after it is a change instead of the baseline. The
+                // call after the reply returns the same watch and sets `use_poll_timeout`.
+                let _ = self.sync_watch(&mut watch, tx, out_tx);
             }
             let sent = reply.is_none_or(|reply| out_tx.send(reply).is_ok()) && self.flush_notifications(out_tx);
             in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1440,8 +1486,12 @@ impl Server {
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_watch(&mut self, watch: &mut WatchMode, event_tx: &mpsc::Sender<ServeEvent>, out_tx: &mpsc::Sender<String>) -> bool {
         let want = {
+            let app_in_use = self.app_in_use;
             let agent = self.inner.tools();
-            !agent.backend.in_process() && agent.notifications_active()
+            // Not before a call reached the app (#32652): every agent session starts this server,
+            // and most never model, so the handshake alone must not take one of the app's
+            // connections. A client that subscribed to the design resource asked for its changes.
+            !agent.backend.in_process() && agent.notifications_active() && (app_in_use || !agent.subscriptions.is_empty())
         };
         if !want {
             *watch = WatchMode::Idle;
@@ -1494,12 +1544,23 @@ impl Server {
         watch: &mut WatchMode,
         use_poll_timeout: &mut bool,
         reader_closed: &mut bool,
+        side: &Mutex<Option<Side>>,
     ) -> Option<(Incoming, Vec<Value>)> {
         loop {
-            let item = if *use_poll_timeout {
-                match rx.recv_timeout(self.poll_interval) {
+            let idle_left = self.idle_left();
+            let wait = match (*use_poll_timeout, idle_left) {
+                (true, Some(left)) => Some(self.poll_interval.min(left)),
+                (true, None) => Some(self.poll_interval),
+                (false, left) => left,
+            };
+            let item = if let Some(wait) = wait {
+                match rx.recv_timeout(wait) {
                     Ok(ev) => ev,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if self.idle_left() == Some(Duration::ZERO) {
+                            self.release_idle(watch, use_poll_timeout, side);
+                            continue;
+                        }
                         self.handle_watch_timeout(watch, event_tx, out_tx, use_poll_timeout);
                         if !self.flush_notifications(out_tx) {
                             return None;
@@ -1527,6 +1588,37 @@ impl Server {
                     }
                 }
             }
+        }
+    }
+    /// How long until an idle session closes its connections to the app: `None` when there is
+    /// nothing to close (the session runs in this process, or they were closed already).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn idle_left(&mut self) -> Option<Duration> {
+        if self.idle_released || self.inner.tools().backend.in_process() {
+            return None;
+        }
+        Some(self.idle_release.saturating_sub(self.last_message.elapsed()))
+    }
+    /// Close the connections to the app after [`Server::idle_release`] without a message
+    /// (#32652): the request connection, a side channel's, and the `control.subscribe` stream
+    /// unless the client subscribed to the design resource. Not while a request is still running
+    /// in the app (its reply waits on the connection): then it looks again after another idle
+    /// period. The next tool call connects again, and the stream follows once a call reached the
+    /// app.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_idle(&mut self, watch: &mut WatchMode, use_poll_timeout: &mut bool, side: &Mutex<Option<Side>>) {
+        if !self.inner.tools().backend.release_idle() {
+            self.last_message = Instant::now();
+            return;
+        }
+        self.idle_released = true;
+        self.app_in_use = false;
+        if let Ok(mut s) = side.lock() {
+            *s = None;
+        }
+        if self.inner.tools().subscriptions.is_empty() {
+            *watch = WatchMode::Idle;
+            *use_poll_timeout = false;
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
